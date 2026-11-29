@@ -146,6 +146,14 @@ def test_goal_signal_requires_field_space_velocity(monkeypatch):
     fed_positions = [pos for pos, _s, _t in spy.calls if pos is not None]
     assert fed_positions, "the detector must be fed field-metre positions"
 
+    # Synthetic velocity dicts, both directions, at the guard boundary itself.
+    guard = getattr(app_mod, "_goal_line_ball_pos", None)
+    assert guard is not None, "the field-space guard helper must exist"
+    assert guard({"posXm": 340.0, "posYm": 0.55, "speedMps": 900.0,
+                  "homography": False}) is None
+    assert guard({"posXm": 34.0, "posYm": -1.0}) is None  # absent flag fails closed
+    assert guard({"posXm": 34.0, "posYm": -1.0, "homography": True}) == (34.0, -1.0)
+
 
 # ----------------------------------------------------------- AC2 mouth width
 def test_default_mouth_is_real_7_32m_goal():
