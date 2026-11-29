@@ -100,3 +100,18 @@ jobs:
       # join the required-check set — that stays a board decision, not a drive-by.
       - name: Test
         run: npm test
+
+      # ADAAAA-9564: the evals python suites are NOT in vitest's include
+      # (`evals/tests/*.py`), so the calibration artifact contract ran nowhere in
+      # CI and a malformed table would only have been caught by a human reading
+      # the ticket. Run the new case here — it needs stdlib + numpy + pillow and
+      # no box, frames or GPU — so a broken artifact fails the build. Same job
+      # because it already has ffmpeg (frame fixtures) and the Python runtime.
+      # The --break-system-packages flag is deliberate: ubuntu-latest marks its
+      # system python externally-managed, and a venv would only add a failure
+      # mode this ephemeral runner does not need. Nothing here is served; the
+      # step installs into the runner's throwaway interpreter.
+      - name: Evals calibration contract (ADAAAA-9564)
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check --break-system-packages pytest numpy pillow
+          python3 -m pytest evals/tests/test_calibrations_9564.py -q
