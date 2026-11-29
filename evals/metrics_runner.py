@@ -23,6 +23,11 @@ Two invocation modes:
    Scores each pass against the §3 bars and emits a paired out-depth delta
    (mean D_vod > D_live). Used for the ADAAAA-4959 first-eval run.
 
+3) Per-class (INC-10 / ADAAAA-9545): add `--per-class` to either mode above to
+   also print the three-class table (GOAL precision / recall live+vod,
+   NEAR_MISS recall, near_miss->GOAL confusion, non-event clip FP rate), each
+   row with counts next to its percentage. The legacy rows are unchanged.
+
 Trace shape (subsume the OutboundEvent contract):
 {
   "events": [
@@ -61,8 +66,161 @@ REACTION_CUES = re.compile(
     r"crowd|erupt|celebrat|pile|bench|dugout|reaction|applause|cheer", re.I
 )
 
+# --------------------------------------------------------- per-class (INC-10) ---
+# ADAAAA-4622 ruling (card 150facd9, option go-zero-gpu): a clip's eval class is
+#   goal       - a goal actually happened
+#   near_miss  - goal-mouth action that did NOT score (near_goal + off_target)
+#   non_event  - warm-up, commentary lull, replay loop
+# The legacy 2-class oracle (`groundTruth.isHighlight`) stays untouched so the
+# INC-9 number still reproduces; this taxonomy only adds a second axis. The
+# class is read from the clip's explicit `class` field and falls back to the
+# phase->class map below, so older manifests keep scoring the old way.
+CLASS_GOAL = "goal"
+CLASS_NEAR_MISS = "near_miss"
+CLASS_NON_EVENT = "non_event"
+CLASS_VALUES = (CLASS_GOAL, CLASS_NEAR_MISS, CLASS_NON_EVENT)
+CLASS_BY_PHASE = {
+    "goal": CLASS_GOAL,
+    "near_goal": CLASS_NEAR_MISS,
+    "off_target": CLASS_NEAR_MISS,
+    "warm_up": CLASS_NON_EVENT,
+    "commentary_lull": CLASS_NON_EVENT,
+    "replay_loop": CLASS_NON_EVENT,
+}
 
-def compute(clips, events, stage_a, tracking, accept, localisation_tolerance_s=None):
+
+def clip_class(clip):
+    """Eval class of one clip: explicit `class`, else its `phase` taxonomy."""
+    cls = clip.get("class")
+    if cls in CLASS_VALUES:
+        return cls
+    return CLASS_BY_PHASE.get(clip.get("phase"))
+
+
+def decision_verdict(dec):
+    """Class a single decide verdict asserts, or None.
+
+    Precedence: an explicit NEAR_MISS assertion (`eventType` NEAR_MISS or
+    `nearMiss: true`) beats `isHighlight`. A positive verdict with no near-miss
+    marker is the legacy GOAL assertion. Rejected windows may still carry the
+    candidate's `eventType: GOAL` (the trace does), which is not a goal claim —
+    `isHighlight: false` keeps them None.
+    """
+    et = str(dec.get("eventType") or "").upper()
+    if et == "NEAR_MISS" or dec.get("nearMiss") is True:
+        return CLASS_NEAR_MISS
+    if dec.get("isHighlight"):
+        return CLASS_GOAL
+    return None
+
+
+def clip_verdict(decs):
+    """Strongest class asserted on one clip (GOAL > NEAR_MISS > none)."""
+    verdicts = {decision_verdict(d.get("decision", {})) for d in decs}
+    if CLASS_GOAL in verdicts:
+        return CLASS_GOAL
+    if CLASS_NEAR_MISS in verdicts:
+        return CLASS_NEAR_MISS
+    return None
+
+
+def _pct(num, den):
+    return round(100.0 * num / den, 1) if den else None
+
+
+def _rate(hits, n):
+    return {"hits": hits, "n": n, "pct": _pct(hits, n)}
+
+
+def per_class_metrics(clips, dec_by_clip):
+    """INC-10 per-class accounting over the labelled clips.
+
+    Every row carries counts next to its percentage so a rate can be audited
+    without re-deriving the denominator. GOAL precision is measured against
+    every clip the pipeline called GOAL (all classes), which is what makes a
+    correct NEAR_MISS verdict stop scoring as a false GOAL.
+    """
+    verdicts = {c["id"]: clip_verdict(dec_by_clip.get(c["id"], [])) for c in clips}
+    by_class = {cls: [c for c in clips if clip_class(c) == cls] for cls in CLASS_VALUES}
+    unclassified = [c for c in clips if clip_class(c) is None]
+
+    goal_clips = by_class[CLASS_GOAL]
+    near_clips = by_class[CLASS_NEAR_MISS]
+    non_clips = by_class[CLASS_NON_EVENT]
+
+    goal_hits = [c for c in goal_clips if verdicts[c["id"]] == CLASS_GOAL]
+    predicted_goal = [c for c in clips if verdicts[c["id"]] == CLASS_GOAL]
+    near_hits = [c for c in near_clips if verdicts[c["id"]] == CLASS_NEAR_MISS]
+    confusion = [c for c in near_clips if verdicts[c["id"]] == CLASS_GOAL]
+    non_fp = [c for c in non_clips if verdicts[c["id"]] == CLASS_GOAL]
+    missed_near = [c for c in near_clips if verdicts[c["id"]] is None]
+
+    def _mode_recall(mode):
+        units = [c for c in goal_clips if c.get("mode") == mode]
+        return _rate(len([c for c in units if verdicts[c["id"]] == CLASS_GOAL]),
+                     len(units))
+
+    return {
+        "clipsN": len(clips),
+        "unclassifiedN": len(unclassified),
+        "goal": {
+            "n": len(goal_clips),
+            "precision": {"hits": len(goal_hits),
+                          "n": len(predicted_goal),
+                          "pct": _pct(len(goal_hits), len(predicted_goal))},
+            "recall": _rate(len(goal_hits), len(goal_clips)),
+            "recallLive": _mode_recall("live"),
+            "recallVod": _mode_recall("vod"),
+            "missedClipIds": sorted(c["id"] for c in goal_clips
+                                    if verdicts[c["id"]] != CLASS_GOAL),
+        },
+        "nearMiss": {
+            "n": len(near_clips),
+            "recall": _rate(len(near_hits), len(near_clips)),
+            "toGoalConfusion": {"count": len(confusion), "n": len(near_clips),
+                                "pct": _pct(len(confusion), len(near_clips)),
+                                "clipIds": sorted(c["id"] for c in confusion)},
+            "missedClipIds": sorted(c["id"] for c in missed_near),
+        },
+        "nonEvent": {
+            "n": len(non_clips),
+            "falsePositiveClips": {"count": len(non_fp), "n": len(non_clips),
+                                   "pct": _pct(len(non_fp), len(non_clips)),
+                                   "clipIds": sorted(c["id"] for c in non_fp)},
+        },
+    }
+
+
+def _print_per_class(pc):
+    """Print the INC-10 table: counts and percentages on every row."""
+    def row(label, r, extra=""):
+        pct = "NA" if r["pct"] is None else f"{r['pct']:.1f}%"
+        print(f"  {label:<42} "
+              f"{r['hits'] if 'hits' in r else r['count']}/{r['n']} = {pct}"
+              f"{('  ' + extra) if extra else ''}")
+
+    print("== per-class report (INC-10 three-class taxonomy) ==")
+    print(f"  clips={pc['clipsN']} unclassified={pc['unclassifiedN']}"
+          f"  (goal={pc['goal']['n']}, near_miss={pc['nearMiss']['n']},"
+          f" non_event={pc['nonEvent']['n']})")
+    if pc["unclassifiedN"]:
+        print("  INCOMPLETE  per-class: manifest clips carry no class/phase")
+        return
+    g, nm, ne = pc["goal"], pc["nearMiss"], pc["nonEvent"]
+    row("GOAL       precision", g["precision"])
+    row("GOAL       recall live", g["recallLive"])
+    row("GOAL       recall vod", g["recallVod"])
+    print(f"  {'GOAL       recall overall':<42} {g['recall']['hits']}/{g['recall']['n']}"
+          f" = {g['recall']['pct']:.1f}%")
+    row("NEAR_MISS  recall", nm["recall"])
+    row("NEAR_MISS  ->GOAL confusion", nm["toGoalConfusion"],
+        "ids=" + ",".join(nm["toGoalConfusion"]["clipIds"]) if nm["toGoalConfusion"]["clipIds"] else "")
+    row("non-event  clip false positives", ne["falsePositiveClips"],
+        "ids=" + ",".join(ne["falsePositiveClips"]["clipIds"]) if ne["falsePositiveClips"]["clipIds"] else "")
+
+
+def compute(clips, events, stage_a, tracking, accept, localisation_tolerance_s=None,
+            per_class=False):
     clips_by_id = {c["id"]: c for c in clips}
     cand_by_clip = {}
     dec_by_clip = {}
@@ -167,7 +325,7 @@ def compute(clips, events, stage_a, tracking, accept, localisation_tolerance_s=N
                        if (c.get("groundTruth") or {}).get("instant") is not None]) - len(loc),
     }
 
-    return {
+    result = {
         "recallLive": recall_live, "recallVod": recall_vod, "precision": precision,
         "e2eLatencyMax": e2e_max, "goalLatencyMedian": goal_median,
         "fpRate": fp_rate, "reactionCited": reaction_rate,
@@ -177,7 +335,12 @@ def compute(clips, events, stage_a, tracking, accept, localisation_tolerance_s=N
         "goalFpUnits": fp, "goalFpRate": (fp / len(negatives)) if negatives else None,
         "recallHits": tp, "negativesN": len(negatives), "positivesN": len(positives),
         "localisation": localisation,
-    }, accept
+    }
+    if per_class:
+        # INC-10: the three-class axis. Absent by default so the legacy report
+        # (and anything consuming its keys) stays byte-identical.
+        result["perClass"] = per_class_metrics(clips, dec_by_clip)
+    return result, accept
 
 
 # ---------------------------------------------------------------- A4 depth ---
@@ -419,6 +582,10 @@ def main():
     ap.add_argument("--loc-tolerance", type=float, default=None,
                     help="localisation tolerance in seconds (default: manifest "
                          "acceptance.localisationToleranceS, else 5.0)")
+    ap.add_argument("--per-class", action="store_true",
+                    help="also print the INC-10 three-class table "
+                         "(GOAL precision/recall, NEAR_MISS recall, "
+                         "near_miss->GOAL confusion, non-event clip FP)")
     args = ap.parse_args()
 
     clips, accept, sport = load_manifest(args.manifest)
@@ -429,14 +596,20 @@ def main():
         lt = json.load(open(args.live))
         vm, _ = compute(clips, vt.get("events", []), vt.get("stageA", {}),
                         vt.get("tracking", {}), accept,
-                        localisation_tolerance_s=args.loc_tolerance)
+                        localisation_tolerance_s=args.loc_tolerance,
+                        per_class=args.per_class)
         lm, _ = compute(clips, lt.get("events", []), lt.get("stageA", {}),
                         lt.get("tracking", {}), accept,
-                        localisation_tolerance_s=args.loc_tolerance)
+                        localisation_tolerance_s=args.loc_tolerance,
+                        per_class=args.per_class)
         print(f"== VOD detail-first pass ==")
         _print_single(vm, accept, sport, "vod")
+        if args.per_class:
+            _print_per_class(vm["perClass"])
         print(f"\n== live baseline pass ==")
         _print_single(lm, accept, sport, "live")
+        if args.per_class:
+            _print_per_class(lm["perClass"])
         print(f"\n== paired out-depth (A4) ==")
         return 0 if _print_outdepth(vm, lm) else 1
 
@@ -446,11 +619,15 @@ def main():
     trace = json.load(open(args.trace))
     m, a = compute(clips, trace.get("events", []), trace.get("stageA", {}),
                    trace.get("tracking", {}), accept,
-                   localisation_tolerance_s=args.loc_tolerance)
+                   localisation_tolerance_s=args.loc_tolerance,
+                   per_class=args.per_class)
     rc = _print_single(m, a, sport, args.trace)
     dm = m.get("depthMean")
     if dm is not None:
         print(f"out-depth D_detail mean = {dm:.1f} (n={m.get('depthN')})")
+    if args.per_class:
+        print()
+        _print_per_class(m["perClass"])
     return rc
 
 

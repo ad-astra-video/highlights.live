@@ -55,6 +55,29 @@ Runner self-check for the paired accounting (no ffmpeg/GPU):
 python3 evals/tests/test_metrics_runner_depth.py  # or pytest evals/tests/test_metrics_runner_depth.py
 ```
 
+## INC-10 — three-class eval contract + per-class metric (ADAAAA-9545)
+
+Every clip in `label-manifest.json` now carries an explicit `class` next to its
+legacy `groundTruth.isHighlight`:
+
+| class | phases | meaning |
+| --- | --- | --- |
+| `goal` | `goal` | a goal happened |
+| `near_miss` | `near_goal`, `off_target` | goal-mouth action that did not score |
+| `non_event` | `warm_up`, `commentary_lull`, `replay_loop` | nothing to highlight |
+
+`groundTruth.isHighlight` is untouched, so the legacy report still produces the
+INC-9 number (60.0% precision on `inc9-trace-frames.json`). Add `--per-class`
+to the single-trace or paired mode to also print GOAL precision + recall
+(live and VOD), NEAR_MISS recall, near_miss->GOAL confusion, and the non-event
+clip FP rate — counts next to every percentage:
+
+```bash
+python3 evals/metrics_runner.py --per-class evals/label-manifest.json \
+    evals/inc9-trace-frames.json
+python3 evals/tests/test_metrics_runner_per_class.py   # oracle tests, AC3/AC4
+```
+
 ## kids_soccer near-miss eval set + goal-acceptance precision (ADAAAA-7590)
 
 `kids_soccer_near_miss/` is the frame-labelled eval set for the post-bounce
