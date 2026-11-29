@@ -10,12 +10,18 @@ ball positions. No GPU, no IO. It never raises and never emits a field when no
 goal-line calibration is configured (graceful degradation, same pattern as the
 INC-2b homography being optional).
 
+Coordinates are FIELD METRES. Callers must not feed the detector an image-space
+``BallVelocity`` (``homography: false``): image pixels are not metres, and
+grading them against metre thresholds fabricates an outcome. The perceive
+pipeline enforces that with the ``homography`` guard in ``_goal_signal_fields``
+(ADAAAA-9544); this module trusts the positions it is given.
+
 Coordinate convention (must match ``pitch_homography``): field points are (X, Y)
 meters in the calibration's axes. The goal line is a line parallel to one field
 axis at a constant coordinate on the *perpendicular* axis. A ``GoalLineSpec``
 names that perpendicular axis, the goal-line coordinate, and the goal-mouth
 span (on the parallel axis). E.g. a goal at the near end-line of the synthetic
-65x105 pitch (X width, Y length) is ``axis="y", position=0.0`` with the mouth
+68x105 pitch (X width, Y length) is ``axis="y", position=0.0`` with the mouth
 spanning X in ``[mouth_min, mouth_max]``.
 
 Outcome vocabulary (matches the I2 plan): ``goal`` | ``off_target`` | ``blocked``
@@ -36,7 +42,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Optional, Sequence, Tuple
+from typing import Deque, Optional, Sequence, Tuple, cast
 
 # Minimum on-pitch speed (m/s) to treat a ball as having been "shot" toward
 # goal (a genuinely struck ball), vs ambient dribble / bounce.
@@ -47,6 +53,15 @@ NEAR_LINE_M = 3.0
 # Peak speed must fall below this fraction of the window's peak to count as a
 # collapse (blocked / saved) rather than a ball that simply missed the frame.
 BLOCKED_SPEED_FRACTION = 0.4
+# The real goal mouth is 7.32 m wide (inside the posts). A DEFAULT mouth is that
+# width centred on the pitch's cross axis; the old 20..48 defaults described a
+# 28 m mouth, so a wide delivery over the end line classified as `goal`
+# (ADAAAA-9544). An explicit mouthMin/mouthMax from a calibration is used as-is.
+GOAL_MOUTH_WIDTH_M = 7.32
+# Pitch dimensions used ONLY to centre a default mouth (corner-origin field
+# coords, the convention `pitch_homography` and the tests use).
+DEFAULT_PITCH_WIDTH_M = 68.0    # X: cross axis when the goal line is at a Y
+DEFAULT_PITCH_LENGTH_M = 105.0  # Y: cross axis when the goal line is at an X
 
 
 @dataclass
@@ -56,17 +71,36 @@ class GoalLineSpec:
     ``axis`` is the field axis perpendicular to the goal line ("x" or "y").
     The goal line is the plane ``coordinate[axis] == position``. The goal mouth
     spans ``[mouth_min, mouth_max]`` on the *other* axis (the cross axis).
+
+    ``mouth_min``/``mouth_max`` default to a real 7.32 m goal centred on the
+    cross axis of a 68x105 pitch (X: 30.34..37.66; Y: 48.84..56.16). A
+    calibration should always supply the real post coordinates; these defaults
+    are a safe geometry, never a 28 m synthetic mouth.
     """
 
-    axis: str = "y"          # "x" | "y"
-    position: float = 0.0    # goal-line coordinate on `axis` (field meters)
-    mouth_min: float = 20.0  # mouth lower bound on the cross axis (field meters)
-    mouth_max: float = 48.0  # mouth upper bound on the cross axis (field meters)
+    axis: str = "y"                # "x" | "y"
+    position: float = 0.0          # goal-line coordinate on `axis` (field meters)
+    mouth_min: Optional[float] = None  # mouth lower bound on the cross axis
+    mouth_max: Optional[float] = None  # mouth upper bound on the cross axis
 
     def __post_init__(self) -> None:
         self.axis = (self.axis or "y").lower()
         if self.axis not in ("x", "y"):
             raise ValueError("GoalLineSpec.axis must be 'x' or 'y'")
+        # Defaults = a real 7.32 m goal centred on the cross axis (ADAAAA-9544).
+        # A lone explicit bound keeps the real width (the other bound follows).
+        half = GOAL_MOUTH_WIDTH_M / 2.0
+        centre = (DEFAULT_PITCH_WIDTH_M if self.axis == "y"
+                  else DEFAULT_PITCH_LENGTH_M) / 2.0
+        if self.mouth_min is None and self.mouth_max is None:
+            self.mouth_min = centre - half
+            self.mouth_max = centre + half
+        elif self.mouth_min is None:
+            self.mouth_min = float(cast(float, self.mouth_max)) - GOAL_MOUTH_WIDTH_M
+        elif self.mouth_max is None:
+            self.mouth_max = float(cast(float, self.mouth_min)) + GOAL_MOUTH_WIDTH_M
+        self.mouth_min = float(self.mouth_min)
+        self.mouth_max = float(self.mouth_max)
         if self.mouth_max < self.mouth_min:
             self.mouth_min, self.mouth_max = self.mouth_max, self.mouth_min
 
@@ -87,10 +121,13 @@ class GoalLineSpec:
         try:
             axis = str(d.get("axis", "y")).lower()
             position = float(d.get("position", 0.0))
-            mouth_min = float(d.get("mouthMin", d.get("mouth_min", 20.0)))
-            mouth_max = float(d.get("mouthMax", d.get("mouth_max", 48.0)))
+            # Absent bounds -> the real 7.32 m centred default (ADAAAA-9544),
+            # never the old 28 m synthetic mouth.
+            mouth_min = d.get("mouthMin", d.get("mouth_min"))
+            mouth_max = d.get("mouthMax", d.get("mouth_max"))
             return cls(axis=axis, position=position,
-                       mouth_min=mouth_min, mouth_max=mouth_max)
+                       mouth_min=None if mouth_min is None else float(mouth_min),
+                       mouth_max=None if mouth_max is None else float(mouth_max))
         except (TypeError, ValueError):
             return None
 
@@ -187,7 +224,10 @@ class GoalLineDetector:
         last = samples[-1][0]
 
         if crossing_cross is not None:
-            inside = spec.mouth_min <= crossing_cross <= spec.mouth_max
+            # __post_init__ resolves both bounds, so they are floats here.
+            mouth_min = cast(float, spec.mouth_min)
+            mouth_max = cast(float, spec.mouth_max)
+            inside = mouth_min <= crossing_cross <= mouth_max
             cross_of_cross = crossing_cross
             if inside:
                 return GoalLineSignal(True, "goal",

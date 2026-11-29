@@ -1387,6 +1387,47 @@ def _ensure_goal_line_detector(state) -> GoalLineDetector | None:
     return state.goal_line_detector
 
 
+def _goal_line_ball_pos(velocity) -> tuple[float, float] | None:
+    """The ball position to grade, in FIELD METRES, or None when the signal is
+    not field space (ADAAAA-9544).
+
+    ``BallVelocity`` carries ``homography: false`` when the INC-2b pipeline fell
+    back to image space (no pitch calibration); ``posXm``/``posYm`` are then
+    pixels, not metres. Feeding them to the metre-space goal-plane classifier
+    grades pixel coordinates as metres and fabricates a goalCrossed/ballOutcome
+    — with the old 28 m default mouth a wide pixel offset even classified
+    ``goal``. Fail closed: no attested homography -> no position -> the
+    detector treats the frame as a gap and the candidate carries no goal fields
+    (the existing graceful-degradation path, never a fabricated signal).
+    """
+    if not isinstance(velocity, dict) or velocity.get("homography") is not True:
+        return None
+    x, y = velocity.get("posXm"), velocity.get("posYm")
+    if x is None or y is None:
+        return None
+    try:
+        return (float(x), float(y))
+    except (TypeError, ValueError):
+        return None
+
+
+def _goal_signal_fields(goal_det, velocity, timestamp: float) -> dict:
+    """Feed one frame's ball signal to the goal-line detector and return the
+    evidence fields to attach.
+
+    Empty when the signal is not field space, the detector has not seen enough
+    samples yet, or no goal-line spec is configured — absent, never fabricated.
+    """
+    pos = _goal_line_ball_pos(velocity)
+    speed = velocity.get("speedMps") if isinstance(velocity, dict) else None
+    gl = goal_det.update(pos, speed, timestamp)
+    # `pos is None` is a gap frame: never emit fields even if a detector
+    # returned a signal for it (fail closed on the field-space guard).
+    if pos is None or gl is None:
+        return {}
+    return {"goalCrossed": bool(gl.goalCrossed), "ballOutcome": gl.ballOutcome}
+
+
 def _apply_calibration(state, homography, goal_line) -> None:
     """Apply a per-session goal-line calibration (ADAAAA-6489 / ADAAAA-7159 Gap 2):
     an image->field pitch homography + goal-line plane spec, supplied per
@@ -2406,19 +2447,17 @@ def process_frame(state, seq: int, timestamp: float, image_b64: str) -> tuple[di
     # goal-plane classifier and attach goalCrossed / ballOutcome to the
     # candidate as first-class evidence. Optional and fault-tolerant: no goal-
     # line spec (or no ball position) => no fields on the candidate.
+    # ADAAAA-9544: a `homography: false` velocity is IMAGE space — its
+    # posXm/posYm are pixels, so `_goal_line_ball_pos` refuses it and the
+    # detector is fed nothing (no fabricated pixel-as-metre outcome).
     goal_signal_fields: dict = {}
     goal_det = _ensure_goal_line_detector(state)
     if goal_det is not None:
         _t_goal = _perf_now()
         try:
-            _vel = ball_signal_fields.get("ballVelocity") or {}
-            _pos = None
-            if _vel.get("posXm") is not None and _vel.get("posYm") is not None:
-                _pos = (float(_vel["posXm"]), float(_vel["posYm"]))
-            _gl = goal_det.update(_pos, _vel.get("speedMps"), timestamp)
-            if _gl is not None:
-                goal_signal_fields["goalCrossed"] = bool(_gl.goalCrossed)
-                goal_signal_fields["ballOutcome"] = _gl.ballOutcome
+            goal_signal_fields = _goal_signal_fields(
+                goal_det, ball_signal_fields.get("ballVelocity"), timestamp
+            )
         except Exception as e:  # noqa: BLE001
             log.warning("goal-line signal skipped for frame %s: %s", seq, e)
         finally:
