@@ -26,11 +26,28 @@ Run on the GPU box (gpu-box) next to the deployed containers:
 (clips should be reachable from the box at the path in the manifest's
 `source` after the `host:` prefix is stripped; use --clip-root to override.)
 
+Goal-line calibration (INC-10 / ADAAAA-9556): passing a goal line WITHOUT the
+frame->field homography it was measured in would grade image pixels as metres,
+so the drive refuses rather than measuring a fabricated signal. Supply both, or
+neither:
+
+    python3 evals/drive_inc8.py \\
+        --manifest evals/label-manifest.json \\
+        --homography evals/calib/<clip>.json \\   # row-major 3x3 image->field
+        --goal-line '{"axis":"y","position":0.0,"mouthMin":30.34,"mouthMax":37.66}' \\
+        --out evals/inc10-trace.json
+
+The calibration file may also carry the goal line (`{"homography": [...],
+"goalLine": {...}}`), in which case `--goal-line` is not needed. Perceive drops a
+bad calibration value silently, so any unreadable/malformed artifact exits
+non-zero naming the flag, the path and the fault.
+
 Pure stdlib + `requests`/`urllib`; no runtime deps on the box beyond ffmpeg.
 """
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import subprocess
@@ -89,15 +106,180 @@ def http_json(url: str, payload: dict, timeout: float = 60.0,
         return json.loads(resp.read().decode())
 
 
+# --- per-clip goal-line calibration (INC-10 / ADAAAA-9556) -------------------
+# The alpha2 measurement pass must ship a REAL frame->field homography plus the
+# goal-line plane it was measured in, or perceive's goal-line classifier grades
+# IMAGE PIXELS as METRES (ADAAAA-9544 refuses that internally, but the run then
+# reports an all-absent `ballOutcome` column that reads as "no goals scored").
+#
+# The field names are NOT invented here: they are the deployed contract. The
+# server sends `GoalLineCalibration` (`services/server/src/analyzer.ts`) on every
+# /analyze, and perceive parses exactly `homography` (row-major 3x3 image->field,
+# 9 numbers) + `goalLine` ({axis, position, mouthMin, mouthMax}, field metres)
+# into `_apply_calibration` (`services/perceive/app/__init__.py`). The decide leg
+# consumes the calibration DERIVED attestation instead: `evidence.goalCrossed` /
+# `evidence.ballOutcome` (`services/decide/app/__init__.py`, `Evidence`), which is
+# what the server folds into the window evidence it sends to /highlight.
+#
+# Refuse loudly, never silently: perceive IGNORES a bad calibration value (keeps
+# the prior session calibration, logs a warning), so a malformed file on the box
+# would silently produce a calibration-free run. Everything below fails the run
+# non-zero, naming the flag, the path and the fault, BEFORE the pipeline is
+# touched.
+
+GOAL_LINE_AXES = ("x", "y")
+
+
+class CalibrationError(Exception):
+    """A calibration the operator asked for cannot be used. Never swallowed."""
+
+
+def _det3(m: list[float]) -> float:
+    """Determinant of a row-major 3x3 (stdlib only — this driver has no numpy)."""
+    a, b, c, d, e, f, g, h, i = m
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+
+def _read_json_doc(spec: str, flag: str):
+    """Parse `spec` as an inline JSON document, else as a path to a JSON file."""
+    text = spec.strip()
+    if text[:1] in ("{", "["):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            raise CalibrationError(
+                f"{flag} is neither valid inline JSON nor an existing file: {e}") from e
+    try:
+        with open(spec) as fh:
+            raw = fh.read()
+    except OSError as e:
+        raise CalibrationError(f"cannot read {flag} {spec}: {e}") from e
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise CalibrationError(f"{flag} {spec} is not valid JSON: {e}") from e
+
+
+def _num(value, key: str, source: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CalibrationError(f"{source}: '{key}' must be a number, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f):
+        raise CalibrationError(f"{source}: '{key}' must be finite, got {value!r}")
+    return f
+
+
+def _homography_matrix(doc, source: str) -> list[float]:
+    """Flatten the document to the row-major 9 numbers perceive reshapes with
+    `np.asarray(homography, dtype=float).reshape(3, 3)`."""
+    h = doc
+    if isinstance(h, dict):
+        if "homography" not in h:
+            raise CalibrationError(
+                f"--homography {source} has no 'homography' key (expected a 9-number "
+                f"list, a 3x3 array, or an object carrying 'homography')")
+        h = h["homography"]
+    if isinstance(h, list) and len(h) == 3 and all(isinstance(r, list) for r in h):
+        h = [v for row in h for v in row]
+    if not isinstance(h, list) or len(h) != 9:
+        got = f"{len(h)} values" if isinstance(h, list) else type(h).__name__
+        raise CalibrationError(
+            f"--homography {source} must carry a row-major 3x3 image->field homography "
+            f"(9 numbers); got {got}")
+    out = [_num(v, f"homography[{i}]", source) for i, v in enumerate(h)]
+    det = _det3(out)
+    if abs(det) < 1e-12:
+        raise CalibrationError(
+            f"--homography {source} is singular (det={det:.3g}): it maps every image "
+            f"point onto one line, so field positions — and any goal line graded "
+            f"against them — are meaningless")
+    return out
+
+
+def _goal_line_spec(doc, source: str) -> dict:
+    """Validate a goal-line plane spec -> the dict perceive's GoalLineSpec reads.
+
+    Perceive's `GoalLineSpec.from_dict` returns None (drop the spec entirely, keep
+    the prior/none) on a bad axis or a non-numeric value, so a typo would grade NO
+    goal line at all. Refuse it here instead.
+    """
+    if not isinstance(doc, dict):
+        raise CalibrationError(
+            f"{source} must be a JSON object {{axis, position, mouthMin, mouthMax}}, "
+            f"got {type(doc).__name__}")
+    axis = doc.get("axis")
+    if not isinstance(axis, str) or axis.lower() not in GOAL_LINE_AXES:
+        raise CalibrationError(
+            f"{source}: 'axis' must be 'x' or 'y' (the FIELD axis the goal line is "
+            f"perpendicular to — the goal line is coordinate[axis] == position); "
+            f"got {axis!r}")
+    if "position" not in doc:
+        raise CalibrationError(
+            f"{source}: 'position' (the goal-line coordinate in field metres) is required")
+    spec = {"axis": axis.lower(), "position": _num(doc["position"], "position", source)}
+    for key in ("mouthMin", "mouthMax"):
+        if doc.get(key) is not None:
+            spec[key] = _num(doc[key], key, source)
+    if "mouthMin" in spec and "mouthMax" in spec and spec["mouthMax"] < spec["mouthMin"]:
+        raise CalibrationError(
+            f"{source}: mouthMax ({spec['mouthMax']}) is below mouthMin "
+            f"({spec['mouthMin']}) — the goal mouth would be empty")
+    return spec
+
+
+def build_calibration(homography_path: str | None, goal_line_spec: str | None):
+    """Build the /analyze calibration payload from the CLI flags.
+
+    Returns None when neither flag is set (an uncalibrated run is legal and stays
+    byte-identical to the pre-INC-10 wire). Raises CalibrationError — never
+    returns a partially-valid calibration, never prints and carries on — when a
+    goal line is asked for without its homography, or when either artifact cannot
+    be read/parsed/validated.
+    """
+    if homography_path is None:
+        if goal_line_spec is not None:
+            raise CalibrationError(
+                "--goal-line was set but no --homography was given. A goal line "
+                "without the frame->field homography it was measured in grades "
+                "PIXELS as METRES, which is exactly the fabricated-signal failure "
+                "the goal-line guard exists to prevent. Pass --homography PATH "
+                "(row-major 3x3 image->field homography, 9 numbers).")
+        return None
+
+    doc = _read_json_doc(homography_path, "--homography")
+    calibration: dict = {"homography": _homography_matrix(doc, homography_path)}
+    # One artifact per camera: the calibration FILE may carry the goal line too.
+    inline_goal = doc.get("goalLine") if isinstance(doc, dict) else None
+    if goal_line_spec is not None:
+        if inline_goal is not None:
+            raise CalibrationError(
+                f"ambiguous goal line: {homography_path} already carries 'goalLine' "
+                f"and --goal-line was also given; keep exactly one source")
+        calibration["goalLine"] = _goal_line_spec(
+            _read_json_doc(goal_line_spec, "--goal-line"), f"--goal-line {goal_line_spec}")
+    elif inline_goal is not None:
+        calibration["goalLine"] = _goal_line_spec(inline_goal, f"{homography_path}:goalLine")
+    return calibration
+
+
 def analyze_frame(perceive: str, sid: str, seq: int, ts: float, b64: str,
-                  game_hint: str, prefer: list[str], latent: list[float]):
+                  game_hint: str, prefer: list[str], latent: list[float],
+                  calibration: dict | None = None):
     """POST one frame to perceive /app/analyze. Returns (candidate_dict|None,
     obs) where `obs` is the full observation (tracks with bboxes/kind plus raw
     detections) — the honest source for the cheap celebration-discriminator
     signals the deployed live pipeline forwards to decide. Appends the
     wall-clock round-trip to `latent`. perceive binds a session per stream and
-    requires X-Session-Id on every /analyze."""
+    requires X-Session-Id on every /analyze.
+
+    `calibration` is the per-clip goal-line calibration (homography + goalLine),
+    spread onto the SAME body keys the server path sends on every /analyze, so a
+    fresh session inherits it on its first frame. None => no keys => the body is
+    byte-identical to the pre-INC-10 wire.
+    """
     body = {"seq": seq, "timestamp": ts, "image": b64, "gameHint": game_hint, "preferLabels": prefer}
+    if calibration:
+        body.update(calibration)
     t0 = time.monotonic()
     try:
         resp = http_json(f"{perceive}/app/analyze", body, timeout=120.0,
@@ -320,7 +502,9 @@ def celebration_cluster(obs: dict) -> int:
 
 def decide(decide_url: str, sid: str, cand: dict, game_hint: str,
            image_b64: str, reaction: dict | None = None,
-           frame_window: list[str] | None = None) -> dict:
+           frame_window: list[str] | None = None,
+           calibration: dict | None = None,
+           goal_evidence: dict | None = None) -> dict:
     """POST a candidate to decide /highlight (Gemma). Returns the decision dict.
 
     `reaction` is the honest people-reaction evidence (crowdEnergy / audioKind
@@ -337,8 +521,21 @@ def decide(decide_url: str, sid: str, cand: dict, game_hint: str,
     hallucinating a goal from a single ambiguous off-target/warm-up still.
     Sent as `frames` (list of {role, base64}), the first-class temporal input.
     Never ground-truth labels — only the clip's own frames.
+
+    INC-10 (ADAAAA-9556): `goal_evidence` is the observation's own
+    `evidence.goalCrossed` / `evidence.ballOutcome` — the calibration-derived
+    attestation perceive emits once it holds a real homography + goal line. Folded
+    into `evidence` exactly like the server folds a window's seeds, because those
+    are the fields decide's Evidence model hard-gates on. `calibration` rides
+    along as provenance (which calibration graded this call); decide's
+    HighlightRequest ignores unknown top-level keys, so it never 422s. Both
+    absent => the payload is byte-identical to the pre-INC-10 wire.
     """
     evidence = {"trackCount": 1, "maxVelocity": 0.0, "ocrHits": 0}
+    if isinstance(goal_evidence, dict):
+        for key in ("goalCrossed", "ballOutcome"):
+            if goal_evidence.get(key) is not None:
+                evidence[key] = goal_evidence[key]
     r = dict(reaction or {})
     # Forward the candidate's honest INC-2b ball signal (shot signature) the
     # same way buildReactionEvidence does for the live pipeline — never
@@ -365,6 +562,10 @@ def decide(decide_url: str, sid: str, cand: dict, game_hint: str,
         "frames": [{"role": "full", "base64": b} for b in (frame_window or [])],
         "reasoningEffort": "none",
     }
+    if calibration:
+        # Provenance: which calibration graded this call's geometry. decide's
+        # HighlightRequest is extra="ignore", so this is inert but recorded.
+        payload["calibration"] = calibration
     try:
         d = http_json(f"{decide_url}/highlight", payload, timeout=120.0)
         return d
@@ -373,7 +574,7 @@ def decide(decide_url: str, sid: str, cand: dict, game_hint: str,
                 "reason": f"decide transport error: {e}"}
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest", default="evals/label-manifest.json")
     ap.add_argument("--perceive", default=os.environ.get("PERCEIVE_URL", "http://127.0.0.1:8080"))
@@ -388,7 +589,34 @@ def main() -> int:
     ap.add_argument("--decide-frames", type=int, default=3,
                     help="temporal frames from the candidate moment sent to decide "
                          "(honest, in-scope INC-9 precision fix; 0 disables)")
+    # INC-10 per-clip goal-line calibration (ADAAAA-9556). Both default to None:
+    # an uncalibrated run is legal and stays byte-identical to the old wire. A
+    # goal line WITHOUT its homography is refused, never graded in pixels.
+    ap.add_argument("--homography", default=None,
+                    help="path to a JSON calibration: row-major 3x3 image->field "
+                         "homography (9 numbers), a 3x3 nested array, or an object "
+                         "{homography, goalLine}. Sent on every /analyze as "
+                         "`homography` (+ `goalLine`), the deployed perceive contract")
+    ap.add_argument("--goal-line", default=None,
+                    help="goal-line plane spec in the calibration's FIELD METRES: inline "
+                         "JSON '{\"axis\":\"y\",\"position\":0.0,\"mouthMin\":30.34,"
+                         "\"mouthMax\":37.66}' or a path to one. Requires --homography")
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
+
+    # Refuse loudly, never silently (INC-10 / ADAAAA-9556). Perceive degrades a
+    # bad calibration to "no goal-line signal", which is indistinguishable in the
+    # trace from "no goal was scored", so a broken artifact must stop the run
+    # here instead of producing a calibration-free measurement.
+    try:
+        calibration = build_calibration(args.homography, args.goal_line)
+    except CalibrationError as exc:
+        print(f"drive_inc8: REFUSING to run: {exc}", file=sys.stderr)
+        return 2
 
     with open(args.manifest) as fh:
         manifest = json.load(fh)
@@ -402,6 +630,17 @@ def main() -> int:
     tracking = {}
 
     print(f"INC-8 drive: {len(clips)} clips, gameHint='{args.game_hint}', fps={args.fps}")
+    if calibration:
+        gl = calibration.get("goalLine")
+        plane = (f"goal line {gl['axis']}={gl['position']} m, mouth "
+                 f"[{gl.get('mouthMin')}, {gl.get('mouthMax')}] m" if gl
+                 else "NO goal line (homography only: field-space velocity, no ballOutcome)")
+        print(f"calibration: {plane} <- {args.homography}")
+        if not gl:
+            print("drive_inc8: WARNING: --homography without --goal-line: perceive emits "
+                  "no goalCrossed/ballOutcome, so the goal column will read not_captured",
+                  file=sys.stderr)
+    warned_image_space = False
     for clip in clips:
         cid = clip["id"]
         mode = clip.get("mode", "live")
@@ -420,7 +659,20 @@ def main() -> int:
                 continue
             cand_obs_by_seq = {}
             for i, ts, b64 in frames:
-                cand, obs = analyze_frame(args.perceive, sid, i, ts, b64, args.game_hint, prefer, latent)
+                cand, obs = analyze_frame(args.perceive, sid, i, ts, b64, args.game_hint,
+                                          prefer, latent, calibration)
+                if calibration and not warned_image_space:
+                    # Perceive keeps the prior session calibration on a bad value,
+                    # so a calibration it did not adopt looks exactly like "no goal
+                    # scored". Shout once, never silently.
+                    bv = (obs.get("evidence") or {}).get("ballVelocity")
+                    if isinstance(bv, dict) and bv.get("homography") is False:
+                        print("drive_inc8: WARNING: --homography was sent but perceive "
+                              "reported image-space ballVelocity (homography=false): the "
+                              "served perceive did not adopt the calibration, so goal "
+                              "fields (goalCrossed/ballOutcome) will be absent",
+                              file=sys.stderr)
+                        warned_image_space = True
                 if cand is not None:
                     stage_total += 1
                     cand_obs_by_seq[i] = (cand, obs)
@@ -447,7 +699,8 @@ def main() -> int:
                         "crowdEnergy": ce, "audioKind": kind, "humansInMotion": n_tracks,
                         "celebrationCluster": cluster, "ballInGoalMouth": bigm,
                     }
-                    dec = decide(args.decide, sid, cand, args.game_hint, frame_b64, reaction, window)
+                    dec = decide(args.decide, sid, cand, args.game_hint, frame_b64, reaction,
+                                 window, calibration, obs.get("evidence"))
                     events.append({"type": "decision", "clipId": cid, "timestamp": cand["timestamp"] + 2.0,
                                    "decision": dec, "reaction": reaction, "frameWindow": len(window)})
                     if not dec.get("isHighlight"):
@@ -459,6 +712,10 @@ def main() -> int:
         "stageA": {"totalCandidates": stage_total, "rejected": stage_rejected},
         "tracking": tracking,
     }
+    if calibration:
+        # Provenance: which calibration graded every pixel->metre conversion in
+        # this trace. metrics_runner reads only its own keys, so this is additive.
+        trace["calibration"] = calibration
     with open(args.out, "w") as fh:
         json.dump(trace, fh, indent=2)
     print(f"\nWrote {len(events)} events -> {args.out}")
