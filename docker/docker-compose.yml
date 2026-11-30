@@ -896,6 +896,22 @@ services:
       # wait-miss row cannot spend the whole bar before its decide starts.
       - LIVE_DECIDE_ASR_HEADROOM_MS=${LIVE_DECIDE_ASR_HEADROOM_MS:-0}
       - LIVE_DECIDE_CONFIRM=${LIVE_DECIDE_CONFIRM:-1}
+      # ADAAAA-9588 (landing ADAAAA-9457's forward of the ADAAAA-7853 lever):
+      # pre-dive overlap collapse. `config.ts` parsed this knob since 7853, but
+      # this `environment:` list is explicit and the `server:` service has no
+      # `env_file:`, so a `docker/.env` value reaches the container ONLY through
+      # a line on this list. The forward lived only as an uncommitted commit in
+      # the box checkout (HEAD `8199f018`), and `docker/deploy.sh` builds from
+      # that checkout's HEAD, so any reconcile to master DROPPED the line and
+      # brought the block back with the flag OFF — silently, because the
+      # container boots fine either way. Measured cost: the 2026-11-28T00:29:22Z
+      # recreate booted `confirmPrediveCollapse=false` while ADAAAA-9457's AC7.2
+      # leg was parked on it, one arm away from buying a flag-OFF measurement.
+      # Default 1 = the posture the served block has carried since the
+      # 18:20:59Z restore, so completing a reconcile is byte-identical in
+      # effect; `CONFIRM_PREDIVE_COLLAPSE=0` in docker/.env remains the
+      # off-switch (config accepts only an explicit `1`/`true` as ON).
+      - CONFIRM_PREDIVE_COLLAPSE=${CONFIRM_PREDIVE_COLLAPSE:-1}
       # ADAAAA-7781: COMPACT verdict contract on the live decide rail. The live
       # pass is decode-bound (measured: p50 9.4 s for a ~1340-char verdict; the
       # box's gemma pair decodes ~150 output tok/s), so decisions/s = tok/s /
