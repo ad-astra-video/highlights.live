@@ -209,12 +209,13 @@ def test_resolve_vocabulary_game_hint_wins_over_event_prefer_labels():
         prefer_labels=["goals", "saves", "red cards", "near-misses", "counter-attacks"],
     )
     assert vocab is not None
-    # ADAAAA-7217 (Increment B): the default soccer roster is ball-first —
-    # players/keeper/referee are NOT in the default per-frame detection
-    # vocabulary; ball (and goal) are.
-    assert "player" not in vocab
+    # ADAAAA-9612: soccer's roster carries the ball, the player stream decide
+    # needs for the celebration argument, and the goal object. Goalkeeper and
+    # referee stay out (ADAAAA-7217 increment B).
+    assert "player" in vocab
     assert "soccer ball" in vocab
     assert "goal" in vocab
+    assert "goalkeeper" not in vocab
     assert "goals" not in vocab
 
 
@@ -228,8 +229,9 @@ def test_resolve_vocabulary_object_prefer_labels_fallback_unknown_hint():
 def test_resolve_vocabulary_game_hint_soccer():
     vocab = florence.resolve_vocabulary(game_hint="soccer")
     assert vocab is not None
-    # ADAAAA-7217 (Increment B): ball-first default roster.
+    # ADAAAA-9612: ball + player + goal; keeper/referee stay out.
     assert "soccer ball" in vocab
+    assert "player" in vocab
     assert "goalkeeper" not in vocab
 
 

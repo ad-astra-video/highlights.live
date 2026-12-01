@@ -467,10 +467,16 @@ _SOCCER_EVAL_REFERENCE: Mapping[str, Any] = {
 
 SOCCER_PROFILE = GameProfile(
     key="soccer",
-    # Ball-first default roster (ADAAAA-7217 increment B): player/goalkeeper/
-    # referee are dropped from the per-frame detection vocabulary; "goal" stays
-    # as a non-player object. Player detection runs on demand (plan target).
-    vocabulary=("soccer ball", "goal"),
+    # Detection roster. ADAAAA-7217 increment B made this ball-first (player/
+    # goalkeeper/referee dropped). ADAAAA-9612 restores "player": the INC-9
+    # precision argument needs the player/celebration stream to reach decide, and
+    # the closed-vocab gate otherwise drops every open-set person box (Florence
+    # says "person"/"player" -> canonicalized to "player" -> not in the roster ->
+    # gated). Measured at e8c9b7d5 on soc-goal frames: parsed=2 emitted=1 gated=1
+    # (ball only); with "player" in the roster: parsed=2 emitted=2 gated=0.
+    # Goalkeeper/referee stay out (they are not needed for the celebration signal
+    # and would only widen the box set); "goal" stays as a non-player object.
+    vocabulary=("soccer ball", "player", "goal"),
     # Soccer carries canned scoring structure, but perceive takes the actual
     # geometry from the decide brain's TrackingPlan (`plan-zones`) rather than a
     # hand-tuned table, and ADAAAA-7108 removed the GOAL/zone *candidate* trigger.
@@ -480,7 +486,10 @@ SOCCER_PROFILE = GameProfile(
     corroboration_oracle=ScoreboardOcrOracle(),
     triggers=TriggerSubset.of(TRIGGER_AUDIO),
     audio_thresholds=AudioThresholds(),
-    tracking_roster=TrackingRoster(labels=("soccer ball", "goal")),
+    # The roster is a declaration (UI capacity/labels); the live/VOD caps stay at
+    # the charter 3/8. decide reads `objects` (up to 16), not tracks, so the
+    # player stream reaches it even when the live tracker holds only 3 slots.
+    tracking_roster=TrackingRoster(labels=("soccer ball", "player", "goal")),
     eval_set=EvalSet(
         manifest="evals/label-manifest.json",
         vocabulary=_SOCCER_EVAL_VOCABULARY,

@@ -474,6 +474,13 @@ def main():
     ap.add_argument("--decide", default=os.environ.get("DECIDE_URL", "http://127.0.0.1:9090"),
                     help="one decide URL, or a comma-separated pool to rotate over")
     ap.add_argument("--game-hint", default="soccer")
+    ap.add_argument("--perceive-game-hint", default=None,
+                    help="game hint sent to PERCEIVE only (default: --game-hint). "
+                         "A blank value makes perceive fall back to the explicit "
+                         "--prefer-labels closed set instead of the sport profile's "
+                         "roster, which is how a roster change is re-measured at $0 "
+                         "without deploying it (ADAAAA-9612); decide still receives "
+                         "--game-hint.")
     ap.add_argument("--prefer-labels", default="player,soccer ball,goal")
     ap.add_argument("--fps", type=float, default=1.0, help="perceive analysis rate")
     ap.add_argument("--cadence", type=float, default=DEFAULT_CADENCE_S,
@@ -500,6 +507,8 @@ def main():
     units = load_units(args.manifest, args.mode)
     prefer = [s.strip() for s in args.prefer_labels.split(",") if s.strip()]
     decide_pool = [u.strip() for u in args.decide.split(",") if u.strip()]
+    perceive_hint = (args.perceive_game_hint if args.perceive_game_hint is not None
+                     else args.game_hint)
 
     events = []
     stage_total = 0
@@ -537,7 +546,7 @@ def main():
             signals = []
             for fr in frames:
                 obs, cand = analyze_frame(args.perceive, sid, fr["i"], fr["ts"],
-                                          fr["b64"], args.game_hint, prefer)
+                                          fr["b64"], perceive_hint, prefer)
                 sig = observation_signal(obs)
                 sig["ts"] = fr["ts"]
                 sig["candidate"] = cand
@@ -637,6 +646,7 @@ def main():
             "perceive": args.perceive,
             "decide": decide_pool,
             "fps": args.fps,
+            "perceiveGameHint": perceive_hint,
             "cadenceS": args.cadence,
             "windowS": args.window,
             "maxFrames": args.max_frames,
