@@ -1469,6 +1469,33 @@ def finalize_goal_acceptance(decision: dict, prefer_labels: list[str] | None = N
     return decision
 
 
+_WALLCLOCK_TRACK_ID = re.compile(r"\d{10,}")
+
+
+def _stable_track_ids(dets: list) -> dict:
+    """Map a window's wall-clock track ids to a first-appearance ordinal.
+
+    perceive mints ``t<epoch-ms>-<slot>`` / ``seed-<epoch-ms>-<slot>``
+    (services/perceive/app/tracker.py:199,335,384), so the SAME window's prompt
+    changes on every session. Measured on ADAAAA-9628's 12-clip set at a fixed
+    evidence block: 2 of 5 tracker epochs read a NEAR_MISS that the other 3 do
+    not, and two arms of one comparison that differed only in this string read
+    45/near_miss vs 15/not_highlight. A stable ordinal keeps the grouping
+    signal and removes the clock. Short ids (the fixtures' ``t1``/``b0``) are
+    left alone so a hand-authored track id keeps its meaning.
+    """
+    seen: dict = {}
+    for d in dets:
+        if not isinstance(d, dict):
+            continue
+        tid = str(d.get("trackId") or "").strip()
+        if not tid or not _WALLCLOCK_TRACK_ID.search(tid):
+            continue
+        if tid not in seen:
+            seen[tid] = f"t{len(seen) + 1}"
+    return seen
+
+
 def _detection_lines(evidence: dict) -> list[str]:
     """Render the per-detection boxes + ball/goal-line geometry (I4 / ADAAAA-6361)
     as prompt context so Gemma can cite concrete numbers instead of guessing
@@ -1477,6 +1504,7 @@ def _detection_lines(evidence: dict) -> list[str]:
     confidence, optional track id. Ball position / distance-to-goal /
     goal-line-relative are appended when present."""
     dets = evidence.get("detections") or []
+    stable_ids = _stable_track_ids(dets)
     out: list[str] = []
     for d in dets[:16]:
         if not isinstance(d, dict):
@@ -1490,6 +1518,7 @@ def _detection_lines(evidence: dict) -> list[str]:
         conf = d.get("confidence")
         conf_s = f" conf={float(conf):.2f}" if conf not in (None, "") else ""
         tid = (d.get("trackId") or "").strip()
+        tid = stable_ids.get(tid, tid)
         tid_s = f" track={tid}" if tid else ""
         out.append(f"- {label} bbox=[{bbox}]{conf_s}{tid_s}" if bbox else f"- {label}{conf_s}{tid_s}")
     bp = evidence.get("ballPosition")

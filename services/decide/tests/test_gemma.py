@@ -923,6 +923,35 @@ def test_build_prompt_includes_detection_geometry():
     assert '"isHighlight"' in p
 
 
+def test_build_prompt_normalises_wallclock_track_ids():
+    """ADAAAA-9628: the decide prompt must not carry the tracker's wall clock.
+
+    perceive mints track ids as `seed-<epoch-ms>-<slot>` / `t<epoch-ms>-<slot>`,
+    so an identical window produced two different prompts on two sessions and a
+    boundary window's NEAR_MISS verdict flipped with the string. The prompt has
+    to be a function of the evidence, not of when the session started.
+    """
+
+    def ctx(epoch):
+        evidence = {
+            "trackCount": 2,
+            "maxVelocity": 0.2,
+            "ocrHits": 4,
+            "detections": [
+                {"label": "soccer ball", "bbox": [0.30, 0.40, 0.46, 0.90],
+                 "confidence": 1.0, "trackId": f"seed-{epoch}-0"},
+                {"label": "player", "bbox": [0.0, 0.0, 0.99, 0.33],
+                 "confidence": 1.0, "trackId": f"t{epoch}-1"},
+            ],
+        }
+        return build_prompt("SPORTING_EVENT", evidence, "soccer", n_frames=4)
+
+    a, b = ctx(1796149360143), ctx(1796205217999)
+    assert a == b
+    assert "track=t1" in a and "track=t2" in a
+    assert "1796149360143" not in a and "1796205217999" not in a
+
+
 def test_build_prompt_includes_audio_level_curve():
     evidence = {
         "trackCount": 1,
