@@ -62,6 +62,7 @@ from .scoreboard import (
     ScoreboardRoi,
     ScoreboardRoiSelector,
     ScoreboardTracker,
+    _ocr_line_is_broadcast_chrome,
     explicit_scoreboard_roi,
     fallback_score_eligible,
     parse_ocr_score,
@@ -1056,10 +1057,18 @@ def _union_ocr_lines(primary, extra, cap: int = _OCR_LINES_PER_FRAME_CAP) -> lis
     lets the frame vote for EVERY side that was actually printed on it instead of
     discarding the side the winning read happened to miss. Deduped and capped so a
     single frame can never grow the evidence without bound.
+
+    ADAAAA-9653: `extra` is the whole-frame read — the only pass that can see
+    outside the score surface — so its broadcast-chrome lines (sponsor/ad-board
+    tokens, listing rows, credits and host reads the shipped denylists already
+    name) are dropped before the merge. `primary` is a crop of the score surface
+    and is kept verbatim; a real club plate in the whole-frame read still merges,
+    which is the ADAAAA-7909 case the tests pin.
     """
     out: list[str] = []
     seen: set[str] = set()
-    for line in list(primary or []) + list(extra or []):
+    whole = [line for line in list(extra or []) if not _ocr_line_is_broadcast_chrome(line)]
+    for line in list(primary or []) + whole:
         text = str(line or "").strip()
         if not text or text in seen:
             continue

@@ -126,6 +126,64 @@ def _line_is_score_listing(text: str) -> bool:
     return _LISTING_LINE_RE.search(value) is not None
 
 
+# ADAAAA-9653: the WHOLE-FRAME fallback read (ADAAAA-7909) is the only OCR pass
+# that sees outside the score surface, so it is the one that can read a sponsor
+# watermark / ad board / broadcast credit instead of a scorebug. Its lines are
+# unioned straight into the frame's `ocr` list, and that list is what `ocrHits`
+# counts (server `analyzer.ts` -> `res.observation.ocr.length`) and what the
+# decide prompt renders as `ocr="…"` once a window carries a perceive timeline
+# (`services/decide/app/gemma.py:_timeline_record_line`). Measured on the 12-clip
+# corpus (ADAAAA-9628 traces): the served arm unions 162 extra lines across 72
+# frames over the blank-hint control — 121 bare glyph/digit fragments, 19 `www.*`
+# host reads, 2 `COURTESY` credits, and the corpus watermark run.
+#
+# So the union drops broadcast chrome BEFORE it merges. It reuses the vocabularies
+# the crop path already ships — no new words, no model, no threshold:
+#   * ADAAAA-8507 sponsor/league tokens (`_CHROME_TOKEN_RE`);
+#   * ADAAAA-9035 listing / title rows (`_line_is_score_listing`);
+#   * `_PLATE_STOPWORDS` / `_BANNER_PLATE_FRAGMENTS` from `match_context`.
+#
+# Matching is per WORD (glued OCR runs are split on their printed camel-case
+# seams, the same split `_clean_plate` cuts a plate run on), never by substring
+# over the whole line. Measured reason: `_is_banner_plate`'s substring form
+# matches `turkiye` inside `TURKIYEBASKETBOLMB` — the ADAAAA-7909 fixture line
+# that also prints the real club plates (`…8Samsunspor1.CDenizi Basket`) — so a
+# substring rule here would drop the exact club-plate line the union exists to
+# keep. A word-shaped read keeps the plate; a line whose words are ALL chrome
+# words cannot be a club plate.
+_OCR_LINE_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u024f]+")
+
+
+def _ocr_line_is_broadcast_chrome(text: str) -> bool:
+    """Is this OCR line broadcast/sponsor chrome rather than scorebug text?
+
+    ADAAAA-9653. Pure; reads the line only. ``True`` means "do not union this
+    line": it carries a shipped chrome token, a listing/title row, or no word
+    that a club plate could be made of. A real club plate is never one of these
+    words, so an ADAAAA-7909 whole-frame plate still unions.
+    """
+    from .match_context import (  # local: the two parsers stay separable
+        _BANNER_PLATE_FRAGMENTS,
+        _GENERIC_GLUE_SPLIT_RE,
+        _PLATE_STOPWORDS,
+        _fold,
+    )
+
+    value = str(text or "").strip()
+    if not value:
+        return True
+    if _CHROME_TOKEN_RE.search(value) or _line_is_score_listing(value):
+        return True
+    for word in _OCR_LINE_WORD_RE.findall(value):
+        for part in _GENERIC_GLUE_SPLIT_RE.split(word):
+            folded = _fold(part)
+            if not folded:
+                continue
+            if folded in _PLATE_STOPWORDS or folded in _BANNER_PLATE_FRAGMENTS:
+                return True
+    return False
+
+
 # --- Scoreboard region-of-interest (ADAAAA-7081) ------------------------------
 # The scoreboard graphic occupies a bounded region of the broadcast frame. OCR
 # must only ever read inside that region. It is configured as a normalized box

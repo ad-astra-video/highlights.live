@@ -113,6 +113,40 @@ def test_union_ocr_lines_keeps_both_reads_deduped_and_capped():
     assert _union_ocr_lines(None, ["b"]) == ["b"]
 
 
+# --- ADAAAA-9653: broadcast chrome never enters the unioned `ocr` list --------
+# Measured on the 12-clip corpus (9628 traces): the served arm unions 162 extra
+# lines across 72 frames — bare glyph fragments, `www.*` host reads, `COURTESY`
+# credits and the corpus watermark — and `ocrHits` is exactly len(ocr). The
+# chrome the shipped denylists already name must not be unioned; a club plate
+# printed by the whole-frame read must still be (the ADAAAA-7909 case).
+CHROME_LINES = ["COURTESY", "www.soccer.com", "LALIGA", "FULL MATCH : Liverpool 7-6 Chelsea (1080p)"]
+
+
+def test_chrome_predicate_names_only_the_shipped_denylists():
+    from app.scoreboard import _ocr_line_is_broadcast_chrome as chrome
+
+    for line in CHROME_LINES:
+        assert chrome(line), line
+    assert chrome("") and chrome("   ")
+    # Kept: a real plate, a score line, and a bare glyph fragment is not chrome
+    # (the glyph residue is a separate measured class, ADAAAA-9653 AC1).
+    assert not chrome(WHOLE_LINE)
+    assert not chrome("45-42")
+    assert not chrome("WESTFORD")
+    assert not chrome(CROP_LINE)
+
+
+def test_union_drops_whole_frame_chrome_and_keeps_the_club_plate():
+    unioned = _union_ocr_lines([CROP_LINE], CHROME_LINES + [WHOLE_LINE])
+    assert unioned == [CROP_LINE, WHOLE_LINE]
+    # The whole-frame read that only printed chrome merges nothing.
+    assert _union_ocr_lines([CROP_LINE], CHROME_LINES) == [CROP_LINE]
+    # The crop read is never filtered: it is a read of the score surface.
+    assert _union_ocr_lines(["www.soccer.com"], []) == ["www.soccer.com"]
+    # The cap is unchanged (ADAAAA-9653 AC2: keep it at 4).
+    assert _app._OCR_LINES_PER_FRAME_CAP == 4
+
+
 def test_clipped_frames_keep_being_repaired_past_the_old_flat_cap(monkeypatch):
     """The read allowance must not run out 18 % into the clip (measured 40@seq 55)."""
     sid = f"sess-{uuid.uuid4().hex[:8]}"
@@ -135,6 +169,45 @@ def test_clipped_frames_keep_being_repaired_past_the_old_flat_cap(monkeypatch):
     kept = [bodies[seq]["ocr"] for seq in clipped if WHOLE_LINE in bodies[seq]["ocr"]]
     assert kept, "a clipped frame past the old cap keeps the recovered club text"
     assert any(CROP_LINE in lines and WHOLE_LINE in lines for lines in kept)
+
+
+class ChromeWholeFrameDet(AlternatingDet):
+    """The measured browser-share shape: the whole-frame read also prints chrome.
+
+    The sponsor credit and the host read are what the served arm dragged into the
+    frame's `ocr` list on the 12-clip corpus (ADAAAA-9628: `COURTESY`,
+    `www.paintbrush.com`); the plate line is the ADAAAA-7909 club text that must
+    survive.
+    """
+
+    def ocr(self, rgb, roi=None):
+        lines = super().ocr(rgb, roi)
+        if roi is None:
+            return CHROME_LINES + lines
+        return lines
+
+
+def test_analyze_never_serves_whole_frame_chrome_in_the_ocr_list(monkeypatch):
+    """End to end on the real frame path: chrome is dropped, the plate survives."""
+    sid = f"sess-{uuid.uuid4().hex[:8]}"
+    det = ChromeWholeFrameDet()
+    monkeypatch.setattr(_app, "get_detector", lambda lora_ref=None: det)
+    client = TestClient(app)
+    bodies = {}
+    for seq in range(120):
+        r = _post(client, sid, seq, timestamp=seq / 3.0)
+        assert r.status_code == 200
+        bodies[seq] = r.json()
+    served = [line for b in bodies.values() for line in (b.get("ocr") or [])]
+    assert served, "the fixture serves OCR lines"
+    for chrome in ("COURTESY", "www.soccer.com"):
+        assert chrome not in served, (chrome, served[:8])
+    # ADAAAA-7909 stays intact: the clipped frame still carries the club text the
+    # whole-frame read recovered, unioned with the crop's own line.
+    assert any(
+        CROP_LINE in (b.get("ocr") or []) and WHOLE_LINE in (b.get("ocr") or [])
+        for b in bodies.values()
+    )
 
 
 def test_repair_read_is_skipped_when_the_bottom_prior_is_already_active(monkeypatch):
